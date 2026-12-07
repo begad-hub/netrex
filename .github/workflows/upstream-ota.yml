@@ -1,0 +1,135 @@
+name: Build customized package from upstream
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: customized-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out customizations
+        uses: actions/checkout@v4
+
+      - name: Install package tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev patch jq
+
+      - name: Build and publish when upstream releases a new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: UserJoo9/Netrex
+          CUSTOM_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          upstream_release="$(curl --fail --silent --show-error \
+            "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest")"
+          upstream_tag="$(jq -er '.tag_name' <<<"$upstream_release")"
+          upstream_version="${upstream_tag#v}"
+          if [[ ! "$upstream_version" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
+            echo "Unsupported upstream release tag: $upstream_tag" >&2
+            exit 1
+          fi
+
+          custom_version="${upstream_version}+cake4.1"
+          release_tag="v${custom_version}"
+          if gh release view "$release_tag" --repo "$CUSTOM_REPO" >/dev/null 2>&1; then
+            echo "Customized release $release_tag already exists."
+            exit 0
+          fi
+
+          upstream_asset="netrex_${upstream_version}_all.deb"
+          asset_url="$(jq -er --arg name "$upstream_asset" \
+            '.assets[] | select(.name == $name) | .browser_download_url' \
+            <<<"$upstream_release")"
+          expected_digest="$(jq -r --arg name "$upstream_asset" \
+            '.assets[] | select(.name == $name) | .digest // empty' \
+            <<<"$upstream_release")"
+
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+          curl --fail --location --silent --show-error \
+            "$asset_url" -o "$workdir/upstream.deb"
+          if [[ "$expected_digest" =~ ^sha256:([0-9a-fA-F]{64})$ ]]; then
+            echo "${BASH_REMATCH[1]}  $workdir/upstream.deb" | sha256sum --check
+          else
+            echo "Upstream release did not provide a SHA-256 digest; refusing an unverifiable package." >&2
+            exit 1
+          fi
+
+          root="$workdir/root"
+          mkdir -p "$root/DEBIAN"
+          dpkg-deb --extract "$workdir/upstream.deb" "$root"
+          dpkg-deb --control "$workdir/upstream.deb" "$root/DEBIAN"
+
+          # This exact patch includes the known-good PPPoE renewal fix, Cake4
+          # SQM toggle, live refresh changes, and Tailscale installer fix.
+          # Any upstream overlap must stop the release for manual review.
+          patch --batch --forward --fuzz=0 --directory "$root" --strip=1 \
+            < customizations/netrex-customizations.patch
+
+          ROOT="$root" VERSION="$custom_version" python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          version = os.environ["VERSION"]
+          version_file = pathlib.Path(os.environ["ROOT"]) / "opt/quota-manager/quota/version.py"
+          text = version_file.read_text()
+          updated, count = re.subn(
+              r'(?m)^__version__ = "[^"]+"$',
+              f'__version__ = "{version}"',
+              text,
+          )
+          if count != 1:
+              raise SystemExit("Could not set exactly one app version line")
+          version_file.write_text(updated)
+          PY
+          
+          sed -i -E "s/^Version:.*/Version: ${custom_version}/" "$root/DEBIAN/control"
+          python3 - "$root/DEBIAN/changelog" "$custom_version" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          version = sys.argv[2]
+          text = path.read_text()
+          updated, count = re.subn(
+              r"^netrex \([^)]*\)", f"netrex ({version})", text, count=1
+          )
+          if count != 1:
+              raise SystemExit("Could not update Debian changelog version")
+          path.write_text(updated)
+          PY
+
+          # Required markers make a partially applied or wrong-source package fail closed.
+          topology="$root/opt/quota-manager/quota/topology.py"
+          grep -Fq 'connect_timeout_s: float = 75.0' "$topology"
+          grep -Fq 'ip", "addr", "flush", "dev", interface' "$topology"
+          grep -Fq 'internet connectivity verified' "$topology"
+          grep -Fq 'cake_sqm_enabled' "$root/opt/quota-manager/quota/shaping.py"
+          grep -Fq 'repo: str = "'"$CUSTOM_REPO"'"' "$root/opt/quota-manager/core/config.py"
+
+          package="$workdir/netrex_${custom_version}_all.deb"
+          dpkg-deb --build --root-owner-group -Zgzip -z1 "$root" "$package"
+          [[ "$(dpkg-deb --field "$package" Package)" == "netrex" ]]
+          [[ "$(dpkg-deb --field "$package" Version)" == "$custom_version" ]]
+          [[ "$(dpkg-deb --field "$package" Architecture)" == "all" ]]
+          sha256sum "$package"
+
+          notes="Automated Netrex build from upstream ${upstream_tag}, with this repository's reviewed customizations. The build stops if the patch no longer applies cleanly. Includes the known-good PPPoE renewal fix, Cake4 SQM toggle, faster live data refresh, and Tailscale installer fix."
+          gh release create "$release_tag" "$package" \
+            --repo "$CUSTOM_REPO" \
+            --title "Netrex ${custom_version}" \
+            --notes "$notes"
