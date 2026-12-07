@@ -1,0 +1,658 @@
+--- a/opt/quota-manager/api/app.py
++++ b/opt/quota-manager/api/app.py
+@@ -3770,6 +3770,7 @@
+     async def set_network(body: NetworkUpdate) -> dict[str, Any]:
+         result = await service.set_shaping(
+             enabled=body.enabled,
++            cake_sqm_enabled=body.cake_sqm_enabled,
+             total_down_mbps=body.total_down_mbps,
+             total_up_mbps=body.total_up_mbps,
+             lan_rate_mbps=body.lan_rate_mbps,
+@@ -4698,7 +4699,7 @@
+         try:
+             # One snapshot on connect so the panel renders instantly; the
+             # periodic pushes come from the single shared _push_loop below
+-            # (one payload build per 5 s for ALL sockets — N sockets never
++            # (one payload build per 3 s for ALL sockets — N sockets never
+             # trigger N builds, each a ~30-query DB round-trip).
+             await ws.send_json({"type": "snapshot", "data": await _dashboard_payload()})
+             while True:
+@@ -4717,7 +4718,7 @@
+ 
+     async def _push_loop() -> None:
+         while True:
+-            await asyncio.sleep(5)
++            await asyncio.sleep(3)
+             if not active_ws:
+                 continue
+             # Safety net for every path that rotates the token.
+--- a/opt/quota-manager/api/schemas.py
++++ b/opt/quota-manager/api/schemas.py
+@@ -125,8 +125,10 @@
+ 
+     #: Master switch for speed shaping. Off => tc tree removed, caps unused.
+     enabled: Optional[bool] = None
++    #: Select CAKE for the aggregate/device leaf queues. None leaves it alone.
++    cake_sqm_enabled: Optional[bool] = None
+     #: Total DOWNLOAD line speed in Mbps — set to the REAL line rate so the
+-    #: queue forms at the tc layer where fq_codel can keep pings low under load.
++    #: queue forms at the tc layer where AQM can keep pings low under load.
+     total_down_mbps: Optional[float] = _cap_field()
+     #: Total UPLOAD line speed in Mbps (same reasoning as total_down).
+     total_up_mbps: Optional[float] = _cap_field()
+--- a/opt/quota-manager/core/config.py
++++ b/opt/quota-manager/core/config.py
+@@ -455,7 +455,7 @@
+ 
+     enabled: bool = True
+     #: GitHub owner/repo holding the releases + the CHANGELOG.md.
+-    repo: str = "UserJoo9/Netrex"
++    repo: str = "begad-hub/netrex"
+     #: Release-check cadence (hours).
+     interval_hours: int = 24
+ 
+--- a/opt/quota-manager/quota/engine.py
++++ b/opt/quota-manager/quota/engine.py
+@@ -84,7 +84,7 @@
+     #: seconds of traffic that ``by_ip`` / ``gateway`` cover (the real time
+     #: between two counter flushes). Live speeds must divide by THIS, not by an
+     #: assumed 15 s — a slow/late maintenance tick would otherwise inflate them.
+-    interval_s: float = 15.0
++    interval_s: float = 3.0
+     #: ip -> LOCAL (LAN) byte deltas since the last flush: client<->uplink-subnet
+     #: hosts (router, NAS, ...) crossing the forward hook plus client<->box
+     #: traffic (dashboard, share portal, live transfer) on the input/output
+--- a/opt/quota-manager/quota/history_analytics.py
++++ b/opt/quota-manager/quota/history_analytics.py
+@@ -307,7 +307,7 @@
+     # the speed is bytes / the real window between flushes (not a fixed 15 s).
+     # A snapshot older than a few windows is stale (maintenance loop stuck) —
+     # report zero rather than a frozen, made-up speed.
+-    window_s = float(getattr(live, "interval_s", 15.0) or 15.0)
++    window_s = float(getattr(live, "interval_s", 3.0) or 3.0)
+     window_s = min(120.0, max(1.0, window_s))
+     live_ts = float(getattr(live, "ts", 0.0) or 0.0)
+     snapshot_stale = bool(live_ts) and (now_ts - live_ts) > max(45.0, 3 * window_s)
+--- a/opt/quota-manager/quota/service.py
++++ b/opt/quota-manager/quota/service.py
+@@ -1524,6 +1524,7 @@
+     #: Settings keys for the Linux tc shaper (quota/shaping.py). The master
+     #: toggle, the real line down/up rates in Mbps (0 = not set -> shaper idle).
+     SHAPING_ENABLED_KEY = "shaping_enabled"
++    SHAPING_CAKE_SQM_KEY = "shaping_cake_sqm_enabled"
+     SHAPING_DOWN_KEY = "shaping_total_down_mbps"
+     SHAPING_UP_KEY = "shaping_total_up_mbps"
+     SHAPING_LAN_RATE_KEY = "shaping_lan_rate_mbps"
+@@ -1544,6 +1545,8 @@
+         """Current shaping settings (the shaper reads these each maintenance
+         tick, so a change takes effect within ~15 s, like blocks/bundle)."""
+         enabled = (await self.db.get_setting(self.SHAPING_ENABLED_KEY, "0")) == "1"
++        cake_sqm_enabled = (await self.db.get_setting(
++            self.SHAPING_CAKE_SQM_KEY, "1")) == "1"
+         try:
+             total_down = max(0.0, float(
+                 await self.db.get_setting(self.SHAPING_DOWN_KEY, "0") or 0))
+@@ -1560,7 +1563,8 @@
+                 or 0))
+         except ValueError:
+             lan_rate = 1000.0
+-        return {"enabled": enabled, "total_down_mbps": total_down,
++        return {"enabled": enabled, "cake_sqm_enabled": cake_sqm_enabled,
++                "total_down_mbps": total_down,
+                 "total_up_mbps": total_up, "lan_rate_mbps": lan_rate,
+                 "vpn_pct": await self._num_setting(self.SHAPING_VPN_PCT_KEY),
+                 "vpn_down_mbps": await self._num_setting(
+@@ -1666,6 +1670,7 @@
+         return max(QuotaService.WAN_RENEW_MIN_MINUTES, n)
+ 
+     async def set_shaping(self, enabled: bool | None = None,
++                          cake_sqm_enabled: bool | None = None,
+                           total_down_mbps: float | None = None,
+                           total_up_mbps: float | None = None,
+                           lan_rate_mbps: float | None = None,
+@@ -1680,6 +1685,10 @@
+             await self.db.set_setting(self.SHAPING_ENABLED_KEY,
+                                       "1" if enabled else "0")
+             changes.append(f"shaping {'enabled' if enabled else 'disabled'}")
++        if cake_sqm_enabled is not None:
++            await self.db.set_setting(self.SHAPING_CAKE_SQM_KEY,
++                                      "1" if cake_sqm_enabled else "0")
++            changes.append(f"CAKE SQM {'enabled' if cake_sqm_enabled else 'disabled'}")
+         if total_down_mbps is not None:
+             total_down_mbps = max(0.0, float(total_down_mbps))
+             await self.db.set_setting(self.SHAPING_DOWN_KEY, str(total_down_mbps))
+--- a/opt/quota-manager/quota/shaping.py
++++ b/opt/quota-manager/quota/shaping.py
+@@ -16,9 +16,10 @@
+   un-NAT'd the destination back to the client IP, so we shape directly on
+   egress by ``ip dst`` (no second ifb needed).
+ 
+-Both trees are HTB (hierarchical token bucket) with **fq_codel on every leaf**
+-(the download tree, the default class, and the LAN pass-through) and **cake
+-ack-filter on every upload leaf** — both ALWAYS on, no knob. The class
++Both trees are HTB (hierarchical token bucket). CAKE SQM can be enabled for
++aggregate, per-user, per-device and LAN pass-through queues; disabling it uses
++fq_codel while preserving the same HTB rate hierarchy. Upload CAKE queues use
++``ack-filter``. The class
+ hierarchy enforces:
+ * the **total-link cap** — the root caps at the LAN link rate
+   (``shaping.lan_rate_mbps``) while every WAN class is capped at the configured
+@@ -32,8 +33,8 @@
+ Upload leaves run **cake ack-filter**: a download floods the uplink with TCP
+ ACKs (~3-13% of its own bandwidth), which on a small upload link starves
+ everyone else's handshakes and DNS — cake drops the redundant ACKs before they
+-queue. A kernel without ``sch_cake`` automatically falls back to plain
+-fq_codel on the upload queues (the first rejected cake qdisc switches the rest).
++queue. A kernel without ``sch_cake`` automatically falls back to fq_codel for
++all CAKE leaf queues; unsupported outer CAKE policers use HTB + fq_codel.
+ 
+ LAN traffic gets a **pass-through**: client<->uplink-subnet traffic (NAS,
+ router admin, LAN transfers) AND client<->the box itself (dashboard, SSH,
+@@ -309,6 +310,7 @@
+         self._tree_dirty = False
+         self._rate_map: list[dict[str, Any]] = []
+         self._enabled = False
++        self._cake_sqm_enabled = True
+         self._fair_sharing = False
+         self._total_down = 0.0
+         self._total_up = 0.0
+@@ -322,8 +324,10 @@
+         self.wan_ifb = "ifb1"
+         #: (ppp device, ifindex) when the box dials PPPoE itself (Strong/WAN
+         #: topology): the REAL bottleneck queue is on ppp0, not on the LAN NIC.
++        self._wan_link: tuple[str, int] | None = None
+         self._ppp: tuple[str, int] | None = None
+         self._ppp_dev_shaped = ""
++        self._wan_dev_shaped = ""
+ 
+     # ---------------------------------------------------------------- lifecycle
+ 
+@@ -429,20 +433,24 @@
+                      fair_sharing: bool = False,
+                      vpn_active: bool = False,
+                      rates_measured: bool = False,
+-                     vpn_pct: float = 0.0) -> None:
++                     vpn_pct: float = 0.0,
++                     cake_sqm_enabled: bool = True) -> None:
+         """Reconcile the kernel's tc tree with the desired shaping state.
+ 
+-        The leaf queues are NOT configurable: every queue runs fq_codel, and
+-        the UPLOAD tree's queues run ``cake ack-filter`` (with an automatic
+-        fallback to fq_codel on kernels without sch_cake). Both are always
+-        on — they are what keeps one device's download from inflating
+-        everyone's ping.
++        CAKE SQM is selectable per gateway. When enabled, download leaf queues
++        use CAKE and upload leaves use ``cake ack-filter``; when disabled all
++        aggregate/device leaves use fq_codel. HTB continues to enforce rates.
+         """
+         self._rate_map = sorted(rate_map or [], key=lambda e: str(e.get("ip", "")))
+         self._enabled = bool(enabled)
++        self._cake_sqm_enabled = bool(cake_sqm_enabled)
+         self._fair_sharing = bool(fair_sharing)
+         self._vpn_active = bool(vpn_active)
+-        self._ppp = self._detect_ppp() if self._vpn_active else None
++        # Detect the true WAN device even when VPN sharing is off. The CAKE
++        # toggle then uses that interface for aggregate WAN SQM; VPN mode also
++        # uses it for the existing outer-tunnel shaping path.
++        self._wan_link = self._detect_ppp()
++        self._ppp = self._wan_link if self._vpn_active else None
+         self._rates_measured = bool(rates_measured)
+         self._vpn_pct = max(0.0, min(100.0, float(vpn_pct or 0.0)))
+         self._total_down = max(0.0, float(total_down or 0.0))
+@@ -501,7 +509,8 @@
+              round(float(e.get("user_up") or 0.0), 3),
+              tuple(sorted(e.get("ip6") or ())))
+             for e in self._rate_map)
+-        return (self._enabled, self._fair_sharing, self._vpn_active, self._ppp,
++        return (self._enabled, self._cake_sqm_enabled, self._fair_sharing,
++                self._vpn_active, self._wan_link, self._ppp,
+                 self._rates_measured, self._line_margin_pct,
+                 getattr(self, "_vpn_pct", 0.0),
+                 self._vpn_margin_pct, round(self._total_down, 3),
+@@ -545,9 +554,15 @@
+             f *= self._vpn_margin_pct / 100.0
+         return f
+ 
++    def _wan_sqm_factor(self) -> float:
++        """Keep WAN CAKE below the external bottleneck (93% by default)."""
++        if self._vpn_active:
++            return self._factor()
++        pct = self._line_margin_pct
++        return pct / 100.0 if 0 < pct < 100 else 1.0
++
+     def _detect_ppp(self) -> tuple[str, int] | None:
+-        """The box's real WAN link when it is NOT the LAN NIC (WAN/PPPoE
+-        topology: the box dials ppp0 itself), as ``(name, ifindex)``.
++        """Detect the box's real WAN link when distinct from the LAN NIC.
+ 
+         Taken from the MAIN table's default route (sing-box's auto_route puts
+         its own default in table 2022, never main), so it is the physical
+@@ -579,20 +594,19 @@
+         if found != getattr(self, "_ppp_logged", object()):
+             self._ppp_logged = found
+             if found:
+-                log.info("vpn queue control: WAN link %s (ifindex %d) — "
+-                         "shaping it directly", *found)
++                log.info("WAN queue control: link %s (ifindex %d)", *found)
+             else:
+-                log.info("vpn queue control: no separate WAN link (LAN mode) "
++                log.info("WAN queue control: no separate WAN link (LAN mode) "
+                          "— shaping on %s only", self.iface)
+         return found
+ 
+     def _ppp_cmds(self, dev: str) -> list[list[str]]:
+-        """Queue control on the real WAN link (ppp0): cake on egress at the
+-        UPLOAD rate and a cake-ingress policer (via ifb1) at the DOWNLOAD
+-        rate. Everything the box sends/receives upstream — the encrypted
+-        tunnel AND direct-bypass flows — crosses here, so this is where the
+-        ISP-side queue is prevented. Rates carry the VPN margins."""
+-        f = self._factor()
++        """WAN SQM: CAKE upload on WAN egress, download on ingress IFB.
++
++        Conntrack NAT awareness recovers internal hosts after masquerading;
++        44 bytes is a conservative default Ethernet overhead estimate.
++        """
++        f = self._wan_sqm_factor()
+         cmds: list[list[str]] = []
+         # A fresh process (or a redialed ppp0 that kept a stale qdisc) must not
+         # fail the whole apply on "File exists": clear our two attach points.
+@@ -602,7 +616,7 @@
+         if self._total_up > 0:
+             cmds.append(["tc", "qdisc", "add", "dev", dev, "root", "cake",
+                          "bandwidth", _rate(max(0.256, self._total_up * f)),
+-                         "besteffort", "ack-filter"])
++                         "besteffort", "nat", "overhead", "44", "ack-filter"])
+         if self._total_down > 0 and self._ensure_wan_ifb():
+             cmds += [
+                 ["tc", "qdisc", "add", "dev", dev, "handle", "ffff:",
+@@ -613,7 +627,7 @@
+                  self.wan_ifb],
+                 ["tc", "qdisc", "add", "dev", self.wan_ifb, "root", "cake",
+                  "bandwidth", _rate(max(0.256, self._total_down * f)),
+-                 "besteffort", "ingress"],
++                 "besteffort", "nat", "overhead", "44", "ingress"],
+             ]
+         return cmds
+ 
+@@ -695,27 +709,26 @@
+         return cmds
+ 
+     def _aqm_args(self, upload: bool) -> list[str]:
+-        """Leaf-qdisc args for one tree's queues — ALWAYS on, no knob.
+-
+-        ``fq_codel`` everywhere except the UPLOAD tree: ``cake ack-filter``
+-        (no ``bandwidth`` — HTB still shapes; cake only replaces fq_codel as
+-        the fair queue) suppresses the redundant TCP acknowledgements a
+-        download floods upstream, which on a small upload link otherwise
+-        starve every other device's handshakes + DNS.
++        """Select CAKE SQM or the legacy fq_codel leaf queues.
++
++        CAKE replaces fq_codel on both directions.  The upload tree keeps
++        ``ack-filter`` because redundant TCP ACKs consume scarce upstream
++        capacity; download leaves use plain CAKE.  No ``bandwidth`` is passed
++        here: HTB remains the authoritative rate limiter, while CAKE provides
++        fair queueing and active queue management.
+         """
+-        if upload:
+-            return ["cake", "ack-filter"]
++        if self._cake_sqm_enabled:
++            return ["cake", "ack-filter"] if upload else ["cake"]
+         return ["fq_codel"]
+ 
+     def _apply(self) -> bool:
+         """Program the full tree from the stored state. On any failure, tear
+         down so no half-built tree lingers, then degrade.
+ 
+-        ``cake ack-filter`` is best-effort: a kernel without the sch_cake
+-        module rejects those qdiscs — that must NOT kill the whole tree (the
+-        pre-cake behavior was fine). The first cake rejection switches every
+-        remaining cake queue to plain fq_codel (upload ACK filtering off)
+-        and the apply continues; only a non-cake failure degrades the shaper.
++        CAKE is best-effort: a kernel without sch_cake must not lose the HTB
++        tree. The first rejected CAKE leaf switches every leaf to fq_codel and
++        retries. Unsupported bandwidth-configured outer CAKE queues use the
++        separate HTB/fq_codel fallback below.
+         """
+         cmds = self._build_cmds()
+         idx = 0
+@@ -726,14 +739,16 @@
+             if code == 0:
+                 idx += 1
+                 continue
+-            if not cake_fallback and argv[-2:] == ["cake", "ack-filter"]:
++            if not cake_fallback and "cake" in argv and "bandwidth" not in argv:
+                 cake_fallback = True
+-                log.warning("tc rejected cake ack-filter (%s) — upload queues "
+-                            "fall back to fq_codel (upload ACK filtering is "
+-                            "off on this kernel)", (out or "").strip())
+-                cmds = [a[:-2] + ["fq_codel"]
+-                        if a[-2:] == ["cake", "ack-filter"] else a
+-                        for a in cmds]
++                log.warning("tc rejected a CAKE leaf qdisc (%s) — all CAKE "
++                            "leaf queues fall back to fq_codel",
++                            (out or "").strip())
++                def fallback_leaf(argv: list[str]) -> list[str]:
++                    if "cake" not in argv or "bandwidth" in argv:
++                        return argv
++                    return argv[:argv.index("cake")] + ["fq_codel"]
++                cmds = [fallback_leaf(a) for a in cmds]
+                 continue  # retry the SAME slot, now fq_codel
+             if "cake" in argv and "bandwidth" in argv:
+                 # No sch_cake: fall back to an HTB policer + fq_codel on ifb1.
+@@ -798,6 +813,13 @@
+         if self._vpn_active and self._ppp is not None:
+             self._ppp_dev_shaped = self._ppp[0]
+             cmds += self._ppp_cmds(self._ppp[0])
++        elif (self._enabled and self._cake_sqm_enabled
++              and self._wan_link is not None):
++            # Shape the direct WAN path too: CAKE at a headroom-adjusted rate
++            # is the aggregate bottleneck, while LAN HTB trees keep per-user
++            # and per-device ceilings in force.
++            self._wan_dev_shaped = self._wan_link[0]
++            cmds += self._ppp_cmds(self._wan_link[0])
+         return cmds
+ 
+     def _tree_cmds(self, dev: str, total: float, match_field: str) -> list[list[str]]:
+@@ -850,7 +872,7 @@
+             # Default class: everything without a device leaf (unlimited
+             # devices AND the box's own traffic). Capped at the direction
+             # total so no traffic escapes the line-rate ceiling that makes
+-            # fq_codel effective (a fast unlimited downloader cannot flood
++            # cake effective (a fast unlimited downloader cannot flood
+             # the modem buffer and inflate everyone's ping).
+             ["tc", "class", "add", "dev", dev, "parent", "1:1", "classid",
+              "1:2", "htb", "rate", base, "ceil", base, *base_burst],
+@@ -1008,13 +1030,12 @@
+             argvs.append(["tc", "qdisc", "del", "dev", self.wan_ifb, "root"])
+         for argv in argvs:
+             self._run_best_effort(argv)
+-        if self._ppp_dev_shaped:
+-            for argv in (["tc", "qdisc", "del", "dev", self._ppp_dev_shaped,
+-                          "root"],
+-                         ["tc", "qdisc", "del", "dev", self._ppp_dev_shaped,
+-                          "ingress"]):
++        for dev in {self._ppp_dev_shaped, self._wan_dev_shaped} - {""}:
++            for argv in (["tc", "qdisc", "del", "dev", dev, "root"],
++                         ["tc", "qdisc", "del", "dev", dev, "ingress"]):
+                 self._run_best_effort(argv)
+-            self._ppp_dev_shaped = ""
++        self._ppp_dev_shaped = ""
++        self._wan_dev_shaped = ""
+ 
+     def _run(self, argv: list[str]) -> bool:
+         """Run an apply command; a failure degrades the shaper."""
+--- a/opt/quota-manager/quota/tailscale.py
++++ b/opt/quota-manager/quota/tailscale.py
+@@ -39,7 +39,10 @@
+ #: Network interface the tailnet traffic arrives on (also used by the firewall).
+ INTERFACE = "tailscale0"
+ DEFAULT_HOSTNAME = "quota-gateway"
+-INSTALL_COMMAND = "curl -fsSL https://tailscale.com/install.sh | sh"
++INSTALL_COMMAND = (
++    "bash -o pipefail -c 'if ! command -v curl >/dev/null 2>&1; then "
++    "apt-get update && apt-get install -y curl || exit $?; fi; "
++    "curl -fsSL https://tailscale.com/install.sh | sh'")
+ 
+ RunCommand = Callable[[list[str]], "tuple[int, str]"]
+ 
+@@ -198,7 +201,8 @@
+         code, out = self._status_raw(binary)
+         info = parse_status(out) if code == 0 else parse_status("")
+         if code != 0 and not info["backend"]:
+-            return self._snapshot("daemon_down", (out or "").strip()[-200:])
++            message = self._last_error or (out or "").strip()[-200:]
++            return self._snapshot("daemon_down", message)
+         st = state_from(info["backend"], bool(info["ip"]))
+         return self._snapshot(
+             st, self._last_error if st == "error" else "",
+@@ -236,10 +240,21 @@
+             rc = proc.wait()
+             if rc != 0:
+                 self._last_error = f"install failed (exit {rc})"
++            elif not self.binary():
++                self._last_error = (
++                    "installer exited successfully, but the tailscale binary "
++                    "was not found")
+             else:
+-                self._run(["systemctl", "enable", "--now", "tailscaled"])
+-                self._install_step = INSTALL_STEPS
+-                self._notify("installed")
++                service_rc, service_out = self._run(
++                    ["systemctl", "enable", "--now", "tailscaled"])
++                if service_rc != 0:
++                    detail = (service_out or "").strip()[-200:]
++                    self._last_error = (
++                        "Tailscale installed, but tailscaled failed to start"
++                        + (f": {detail}" if detail else ""))
++                else:
++                    self._install_step = INSTALL_STEPS
++                    self._notify("installed")
+         except Exception as e:  # noqa: BLE001
+             log.exception("tailscale install failed")
+             self._last_error = f"install failed: {e}"
+--- a/opt/quota-manager/quota/topology.py
++++ b/opt/quota-manager/quota/topology.py
+@@ -155,43 +155,83 @@
+ def restart_pppoe(interface: str = "ppp0",
+                   run_command: RunCommand | None = None,
+                   settle_s: float = PPPOE_SETTLE_S,
+-                  sleep: Callable[[float], None] = time.sleep) -> dict[str, object]:
+-    """Restart the PPPoE dial to renew the public IP (the WAN-tab Restart).
+-
+-    In WAN mode the box dials the line itself through the ``quota-wan-ppp``
+-    systemd unit (pppd in the foreground with ``persist`` — see
+-    ``scripts/topology.sh``). Restarting that unit tears the session down and
+-    re-dials; on metered Egyptian lines the ISP hands out a fresh public IP on
+-    the new session — the same effect as restarting the router. The dial is
+-    interrupted for a few seconds while ppp0 comes back up.
+-
+-    Returns ``{"restarted": bool, "state": "active"|"inactive"|"unknown",
+-    "detail": str}`` — ``state`` is ``systemctl is-active``'s answer right
+-    after the restart. Never raises: a missing ``systemctl``, no root, or a
+-    failed restart degrades to ``restarted=False`` with an honest ``detail``
+-    (mirrors :func:`detect_ppp`'s best-effort contract). ``run_command`` is
+-    injectable for tests (default: a subprocess).
++                  sleep: Callable[[float], None] = time.sleep,
++                  connect_timeout_s: float = 75.0,
++                  poll_s: float = 3.0,
++                  link_probe: Callable[[str], dict[str, str]] | None = None,
++                  internet_probe: Callable[[], bool] | None = None) -> dict[str, object]:
++    """Cleanly tear down and re-establish the WAN PPPoE session.
++
++    Stopping the systemd unit is not sufficient on every pppd/systemd failure
++    path: a stale ppp0 address/route can survive and a still-held ISP session
++    can make the immediate redial land in the restricted CGNAT pool. After
++    stopping the unit, flush only the PPP interface's addresses/routes, wait
++    for the ISP session to expire, then start the existing unit (credentials,
++    peer file and topology are deliberately untouched).
++
++    A successful systemd start is NOT treated as a successful renewal. We
++    wait for ppp0 to negotiate a non-CGNAT IPv4 address and for a direct DNS
++    probe to succeed. This DNS probe is used instead of the gateway's TCP
++    probe because Netrex's gateway-egress firewall intentionally blocks the
++    box's own TCP traffic. Never raises; reports failure honestly.
+     """
+     run = run_command or _default_run_command
+-    # stop -> wait -> start, not `restart`: see PPPOE_SETTLE_S.
++    probe_link = link_probe or (lambda dev: detect_ppp(dev))
++    probe_internet = internet_probe or check_internet_dns
++
+     rc, out = run(["systemctl", "stop", "quota-wan-ppp"])
+     if rc != 0:
+         return {"restarted": False, "state": "unknown",
+                 "detail": out.strip() or
+                 f"systemctl stop quota-wan-ppp exited {rc}"}
++
++    # Match the cleanup performed by the LAN->WAN topology reset, but do not
++    # kill pppd independently or disable the service: systemd owns this dial.
++    # ppp0 may not exist yet, so these two commands are intentionally best effort.
++    run(["ip", "addr", "flush", "dev", interface])
++    run(["ip", "route", "flush", "dev", interface])
++    run(["ip", "link", "set", interface, "down"])
+     sleep(settle_s)
++
+     rc, out = run(["systemctl", "start", "quota-wan-ppp"])
+     if rc != 0:
+-        return {"restarted": False, "state": "unknown",
++        return {"restarted": False, "state": "inactive",
+                 "detail": out.strip() or
+                 f"systemctl start quota-wan-ppp exited {rc}"}
+-    code, out2 = run(["systemctl", "is-active", "quota-wan-ppp"])
+-    text = (out2 or "").strip().lower()
+-    state = text if text in ("active", "inactive") else "unknown"
+-    return {"restarted": True, "state": state,
+-            "detail": f"quota-wan-ppp restarted — the PPPoE session re-dialed "
+-                      f"on {interface} (a fresh public IP if the ISP rotates "
+-                      f"it per session)"}
++
++    deadline = time.monotonic() + max(0.0, connect_timeout_s)
++    last_link: dict[str, str] = {"state": "down", "local": "", "peer": ""}
++    while True:
++        try:
++            last_link = probe_link(interface)
++        except Exception:  # noqa: BLE001 — probe failure is a failed check, not a crash
++            log.exception("PPPoE renewal: ppp link probe failed")
++            last_link = {"state": "unknown", "local": "", "peer": ""}
++        local = last_link.get("local", "")
++        if last_link.get("state") == "up" and local and not is_cgnat(local):
++            try:
++                if probe_internet():
++                    return {"restarted": True, "state": "active",
++                            "detail": f"PPPoE reconnected on {interface} with "
++                                      f"IPv4 {local}; internet connectivity verified"}
++            except Exception:  # noqa: BLE001
++                log.exception("PPPoE renewal: internet probe failed")
++        if time.monotonic() >= deadline:
++            break
++        sleep(min(max(poll_s, 0.1), max(deadline - time.monotonic(), 0.1)))
++
++    # Preserve the service state separately from actual link health.
++    code, service_out = run(["systemctl", "is-active", "quota-wan-ppp"])
++    service_state = (service_out or "").strip().lower()
++    if service_state not in ("active", "inactive"):
++        service_state = "unknown"
++    address = last_link.get("local") or "no IPv4 address"
++    reason = ("ISP assigned a restricted CGNAT address " + address
++              if address and is_cgnat(address) else
++              f"PPPoE did not restore verified internet access ({address})")
++    return {"restarted": False, "state": service_state,
++            "detail": reason + f" within {connect_timeout_s:g} seconds; "
++                      "the PPPoE service was started, but the connection is not healthy"}
+ 
+ 
+ _CGNAT = ipaddress.ip_network("100.64.0.0/10")
+--- a/opt/quota-manager/quota/updater.py
++++ b/opt/quota-manager/quota/updater.py
+@@ -32,7 +32,7 @@
+ #: GitHub repo holding the releases (owner/repo). Releases carry one asset per
+ #: package type (see ASSET_KINDS); the repo's ``CHANGELOG.md`` supplies the
+ #: per-version notes (both are the release pipeline's outputs).
+-DEFAULT_REPO = "UserJoo9/Netrex"
++DEFAULT_REPO = "begad-hub/netrex"
+ 
+ #: The project is being renamed (Netrex). The GitHub repository will move to
+ #: ``NEW_REPO`` and GitHub redirects the old name, but a box must not depend on
+--- a/opt/quota-manager/run.py
++++ b/opt/quota-manager/run.py
+@@ -1924,7 +1924,7 @@
+ 
+     async def _maintenance_loop(self) -> None:
+         """Periodic flush + block re-evaluation + engine state sync."""
+-        interval = 15.0
++        interval = 3.0
+         while not self._stop_event.is_set():
+             try:
+                 started = time.perf_counter()
+@@ -2116,7 +2116,7 @@
+         #    push or the API.
+         live_by_ip: dict[str, object] = {}
+         live_lan_by_ip: dict[str, object] = {}
+-        flush_interval = 15.0
++        flush_interval = 3.0
+         if self.engine is not None:
+             snap = await asyncio.to_thread(self.engine.flush)
+             _mono = time.monotonic()
+@@ -2291,7 +2291,7 @@
+ 
+         # 5. Linux: reconcile the tc speed-shaping tree (settings + live IPs).
+         #    update_state is signature-gated, so an unchanged state does not
+-        #    touch the kernel; a DB edit lands here within one tick (<=15 s).
++        #    touch the kernel; a DB edit lands here within one tick (<=3 s).
+         await self._timed("_sync_shaping", self._sync_shaping(ip_to_mac_all))
+ 
+         # 6. Regenerate dnsmasq's domain-rule + tag config if anything
+@@ -2467,7 +2467,8 @@
+                         fair_sharing=fair_sharing,
+                         vpn_active=vpn_active,
+                         rates_measured=rates_measured,
+-                        vpn_pct=float(config.get("vpn_pct") or 0))
++                        vpn_pct=float(config.get("vpn_pct") or 0),
++                        cake_sqm_enabled=bool(config.get("cake_sqm_enabled", True)))
+                 except TypeError:
+                     # Older/narrower update_state signatures: drop the newer
+                     # kwargs progressively instead of losing the shaping call.
+--- a/opt/quota-manager/web/js/core/ws.js
++++ b/opt/quota-manager/web/js/core/ws.js
+@@ -4,7 +4,7 @@
+ export function startLive(onSnapshot, onStatus) {
+   let ws = null, retry = 0, timer = null, poll = null, ping = null, stopped = false;
+   const pollOnce = async () => { try { onSnapshot(await api.get("/api/dashboard")); } catch { /* 401 handled by api */ } };
+-  const startPoll = () => { if (!poll) { pollOnce(); poll = setInterval(pollOnce, 5000); } };
++  const startPoll = () => { if (!poll) { pollOnce(); poll = setInterval(pollOnce, 3000); } };
+   const stopPoll = () => { clearInterval(poll); poll = null; };
+   function connect() {
+     if (stopped) return;
+--- a/opt/quota-manager/web/js/i18n/ar.js
++++ b/opt/quota-manager/web/js/i18n/ar.js
+@@ -232,6 +232,8 @@
+   "n.shape": "حدود سرعة الخط",
+   "n.shape.d": "حط سرعة الخط الحقيقية عشان الطابور يتكوّن هنا والبنج يفضل واطي وقت الحمل.",
+   "n.enabled": "تفعيل تحديد السرعة",
++  "n.cake": "CAKE SQM",
++  "n.cake.d": "استخدم CAKE لطوابير الأجهزة والمجموع؛ عند إيقافه يُستخدم fq_codel. تظل حدود HTB مطبقة.",
+   "n.down": "إجمالي التنزيل (ميجابت/ث)",
+   "n.up": "إجمالي الرفع (ميجابت/ث)",
+   "n.lan": "سرعة الشبكة المحلية (ميجابت/ث)",
+--- a/opt/quota-manager/web/js/i18n/en.js
++++ b/opt/quota-manager/web/js/i18n/en.js
+@@ -233,6 +233,8 @@
+   "n.shape": "Line speed limits",
+   "n.shape.d": "Set your real line speed so the queue forms here and pings stay low under load.",
+   "n.enabled": "Enable speed shaping",
++  "n.cake": "CAKE SQM",
++  "n.cake.d": "Use CAKE for device and aggregate queues; off uses fq_codel. HTB speed limits stay in control.",
+   "n.down": "Total download (Mbps)",
+   "n.up": "Total upload (Mbps)",
+   "n.lan": "LAN rate (Mbps)",
+--- a/opt/quota-manager/web/js/pages/network.js
++++ b/opt/quota-manager/web/js/pages/network.js
+@@ -147,6 +147,7 @@
+       // Speed caps (per person / device) only take effect with shaping ON and
+       // a line speed set — say so when caps exist but cannot apply (#87).
+       capped.length && sp && sp.idle_reason ? h("div", { class: "warnbox", style: { "margin-bottom": "14px" } }, t(sp.idle_reason === "off" ? "n.shape.idle.off" : "n.shape.idle.line")) : null,
++      row(t("n.cake"), t("n.cake.d"), c.cake_sqm_enabled !== false, run(() => post({ cake_sqm_enabled: c.cake_sqm_enabled === false }))),
+       h("div", { class: "form-row" }, field(t("n.down"), "total_down_mbps"), field(t("n.up"), "total_up_mbps")),
+       h("div", { class: "form-row", style: { "margin-top": "12px" } }, field(t("n.lan"), "lan_rate_mbps", t("n.lan.h")), field(t("n.vpnpct"), "vpn_pct", t("n.vpnpct.h"))),
+       h("div", { class: "form-row", style: { "margin-top": "12px" } }, field(t("n.vpndown"), "vpn_down_mbps"), field(t("n.vpnup"), "vpn_up_mbps")),
+--- a/opt/quota-manager/web/js/pages/overview.js
++++ b/opt/quota-manager/web/js/pages/overview.js
+@@ -21,7 +21,7 @@
+   }
+   if (timer) return;
+   const tick = async () => { if (!mine()) { clearInterval(timer); timer = null; return; } try { await loadLive(); ctx.touch(); } catch { /* 401 handled */ } };
+-  tick(); timer = setInterval(tick, 5000);
++  tick(); timer = setInterval(tick, 3000);
+ }
+ const DAY = 86400000;
+ function period(b) {
+--- a/opt/quota-manager/web/js/pages/people.js
++++ b/opt/quota-manager/web/js/pages/people.js
+@@ -14,7 +14,7 @@
+ function poll(ctx) {
+   if (timer) return;
+   const tick = async () => { if (!mine()) { clearInterval(timer); timer = null; return; } try { await loadLive(); ctx.touch(); } catch { /* 401 handled */ } };
+-  tick(); timer = setInterval(tick, 5000);
++  tick(); timer = setInterval(tick, 3000);
+ }
+ 
+ export default function people(ctx) {
