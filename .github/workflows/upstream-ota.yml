@@ -1,6 +1,11 @@
 name: Build customized package from upstream
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/upstream-ota.yml'
+      - 'customizations/**'
   schedule:
     - cron: '17 4 * * *'
   workflow_dispatch:
