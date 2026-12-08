@@ -123,6 +123,7 @@ jobs:
           grep -Fq 'connect_timeout_s: float = 75.0' "$topology"
           grep -Fq 'ip", "addr", "flush", "dev", interface' "$topology"
           grep -Fq 'internet connectivity verified' "$topology"
+          grep -Fq 'PPPoE is down and internet is unreachable' "$root/opt/quota-manager/run.py"
           grep -Fq 'cake_sqm_enabled' "$root/opt/quota-manager/quota/shaping.py"
           grep -Fq 'repo: str = "'"$CUSTOM_REPO"'"' "$root/opt/quota-manager/core/config.py"
 
@@ -133,7 +134,7 @@ jobs:
           [[ "$(dpkg-deb --field "$package" Architecture)" == "all" ]]
           sha256sum "$package"
 
-          notes="Automated Netrex build from upstream ${upstream_tag}, with this repository's reviewed customizations. The build stops if the patch no longer applies cleanly. Includes the known-good PPPoE renewal fix, Cake4 SQM toggle, faster live data refresh, and Tailscale installer fix."
+          notes="Automated Netrex build from upstream ${upstream_tag}, with this repository's reviewed customizations. The build stops if the patch no longer applies cleanly. Includes PPPoE renewal and automatic down-session recovery, Cake4 SQM, faster live data refresh, and the Tailscale installer fix."
           gh release create "$release_tag" "$package" \
             --repo "$CUSTOM_REPO" \
             --title "Netrex ${custom_version}" \
