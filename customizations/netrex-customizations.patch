@@ -656,3 +656,96 @@
  }
  
  export default function people(ctx) {
+--- a/opt/quota-manager/run.py
++++ b/opt/quota-manager/run.py
+@@ -3095,24 +3095,26 @@
+         if elapsed >= cfg_["minutes"] * 60:
+             await self._renew_wan_ip()
+ 
+-    #: ppp0 must be up without internet this long before the first re-dial.
++    #: WAN must be without internet this long before the first recovery dial.
+     WAN_DEAD_AFTER_S = 120.0
+     #: wait after each re-dial before the next one may run (last value repeats).
+     WAN_REDIAL_BACKOFF_S = (180.0, 300.0, 600.0, 900.0)
+ 
+     async def _wan_dead_session_tick(self, status: dict[str, object],
+                                      now: float | None = None) -> bool:
+-        """Re-dial a PPPoE session that is up but carries no internet.
++        """Recover a WAN outage, including a PPP session that is fully down.
+ 
+         On We/ETIS lines a second session on the same username (the router
+         still dialing, a re-dial that beat the ISP's cleanup) is handed a dead
+         100.127.x address: pppd is happy, ppp0 has an IP, LCP echoes are
+-        answered, and nothing ever notices. This waits WAN_DEAD_AFTER_S with
+-        ppp0 up and the internet probe failing, then re-dials through the
+-        stop-wait-start restart, backing off between attempts so the line is
+-        never hammered. A working probe resets everything. Returns True when
+-        it re-dialed this tick.
++        answered, and nothing ever notices. Conversely, pppd's own persist
++        loop can keep retrying indefinitely after a ZTE reboot while ppp0 is
++        down. Track either failure state for WAN_DEAD_AFTER_S, then recover
++        through the stop-wait-start restart, backing off between attempts so
++        the line is never hammered. A working probe resets everything.
++        Returns True when it re-dialed this tick.
+         """
++        injected_clock = now is not None
+         now = time.monotonic() if now is None else now
+         if status.get("internet"):
+             if self._wan_redials:
+@@ -3122,30 +3124,43 @@
+             self._wan_redials = 0
+             self._wan_next_redial = 0.0
+             return False
+-        if status.get("topology") != "wan" or status.get("ppp0") != "up":
+-            # No session at all: pppd's own persist + holdoff is re-dialing.
++        if status.get("topology") != "wan":
+             self._wan_dead_since = None
++            self._wan_redials = 0
++            self._wan_next_redial = 0.0
+             return False
+         ip = str(status.get("ppp_ip") or "")
+         if self._wan_dead_since is None:
+             self._wan_dead_since = now
+-            log.warning(
+-                "wan watchdog: ppp0 is up (%s) but the internet is unreachable%s",
+-                ip or "no address",
+-                " — 100.64.0.0/10 is the restricted pool the ISP gives a second "
+-                "session on the same username (is the router still dialing?)"
+-                if is_cgnat(ip) else "")
++            ppp_state = str(status.get("ppp0") or "unknown")
++            if ppp_state == "up":
++                log.warning(
++                    "wan watchdog: ppp0 is up (%s) but the internet is unreachable%s",
++                    ip or "no address",
++                    " — 100.64.0.0/10 is the restricted pool the ISP gives a second "
++                    "session on the same username (is the router still dialing?)"
++                    if is_cgnat(ip) else "")
++            else:
++                log.warning(
++                    "wan watchdog: PPPoE is down and internet is unreachable; "
++                    "watching for recovery (state %s)", ppp_state)
+             return False
+         if now - self._wan_dead_since < self.WAN_DEAD_AFTER_S or now < self._wan_next_redial:
+             return False
+         self._wan_redials += 1
+-        log.warning("wan watchdog: re-dialing PPPoE (attempt %d, session %s "
+-                    "dead for %.0f s)", self._wan_redials, ip or "?",
++        ppp_state = str(status.get("ppp0") or "unknown")
++        log.warning("wan watchdog: re-dialing PPPoE (attempt %d, link %s, "
++                    "session %s, outage %.0f s)", self._wan_redials,
++                    ppp_state, ip or "none",
+                     now - self._wan_dead_since)
+-        await self._renew_wan_ip()
++        result = await self._renew_wan_ip()
+         backoff = self.WAN_REDIAL_BACKOFF_S
+-        self._wan_next_redial = now + backoff[min(self._wan_redials, len(backoff)) - 1]
+-        self._wan_dead_since = None
++        completed_at = now if injected_clock else time.monotonic()
++        self._wan_next_redial = completed_at + backoff[min(self._wan_redials, len(backoff)) - 1]
++        if result.get("restarted"):
++            self._wan_dead_since = None
++            self._wan_redials = 0
++            self._wan_next_redial = 0.0
+         return True
+ 
+     async def _wan_status(self) -> dict[str, object]:
